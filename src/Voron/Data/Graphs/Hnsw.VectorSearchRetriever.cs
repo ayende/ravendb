@@ -91,8 +91,7 @@ public partial class Hnsw
                 {
                     if (_postingListIterator.Fill(matches[index..], out var total) is false && total is 0)
                     {
-                        _postingListIterator = default;
-                        _postingList = null;
+                        CloseLargePostingList();
                         _currentNode++;
                         continue;
                     }
@@ -203,8 +202,7 @@ public partial class Hnsw
                 {
                     if (_postingListIterator.Fill(matches[index..], out var total) is false && total is 0)
                     {
-                        _postingListIterator = default;
-                        _postingList = null;
+                        CloseLargePostingList();
 
                         _returnedCandidates += _foundCandidateInCurrentSmallPostingList.ToInt32();
                         _foundCandidateInCurrentSmallPostingList = false;
@@ -306,8 +304,17 @@ public partial class Hnsw
             return index;
         }
         
+        private void CloseLargePostingList()
+        {
+            _postingListIterator.Dispose();
+            _postingListIterator = default;
+            _postingList = null;
+        }
+
         public void Dispose()
         {
+            if (_postingList != null)
+                CloseLargePostingList();
             _postingListResults.Dispose();
             _pforDecoder.Dispose();
             _vectorsSearcher?.Dispose();
