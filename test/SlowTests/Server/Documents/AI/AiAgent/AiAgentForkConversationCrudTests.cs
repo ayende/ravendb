@@ -1,6 +1,9 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
 using Raven.Client.Exceptions;
+using Raven.Server.Documents.Handlers.AI.Agents;
 using Tests.Infrastructure;
 using Xunit;
 
@@ -192,12 +195,89 @@ namespace SlowTests.Server.Documents.AI.AiAgent
             await RunTurnAsync(database, "chats/1", "turn 1", snapshotBeforeRunning: true);
             await RunTurnAsync(database, "chats/1", "turn 2", snapshotBeforeRunning: true);
             await RunTurnAsync(database, "chats/1", "turn 3", snapshotBeforeRunning: true);
+            CreateSubConversationDoc(store, "chats/1", "chats/1/sub1");
             await RunTurnAsync(database, "chats/1", "turn 4", snapshotBeforeRunning: true);
-            await RunTurnAsync(database, "chats/1", "turn 5", snapshotBeforeRunning: true);
+
+            // the sub-conversation changes after the root's last write, so its newest revision is newer than the root's
+            using (var session = store.OpenSession())
+            {
+                session.Load<JObject>("chats/1/sub1")["Agent"] = "changed after turn 4";
+                session.SaveChanges();
+            }
+
+            var r5 = await RunTurnAsync(database, "chats/1", "turn 5", snapshotBeforeRunning: true);
 
             // Only 3 snapshots should be available (retention purged the oldest)
             var snapshots = await store.AI.GetConversationSnapshotsAsync("chats/1");
             Assert.Equal(3, snapshots.Count);
+
+            // The policy already made a revision for the root's change vector, so the snapshot must still record its
+            // members there: the list must give the same token as the turn, not one guessed by date
+            var rootKeyPrefix = r5.SnapshotToken[..("chats/1.".Length + SnapshotToken.RevisionKeyLength)];
+            var listed = snapshots.SingleOrDefault(s => s.Token.StartsWith(rootKeyPrefix, StringComparison.Ordinal));
+            Assert.NotNull(listed);
+            Assert.Equal(r5.SnapshotToken, listed.Token);
+        }
+
+        [RavenFact(RavenTestCategory.Ai)]
+        public async Task K14_GetConversationSnapshots_DeleteRevisionDoesNotShortenThePage()
+        {
+            using var store = GetDocumentStore();
+            var database = await Databases.GetDocumentDatabaseInstanceFor(store);
+
+            await store.Maintenance.SendAsync(new Raven.Client.Documents.Operations.Revisions.ConfigureRevisionsOperation(
+                new Raven.Client.Documents.Operations.Revisions.RevisionsConfiguration
+                {
+                    Collections = new System.Collections.Generic.Dictionary<string, Raven.Client.Documents.Operations.Revisions.RevisionsCollectionConfiguration>
+                    {
+                        [Raven.Client.Constants.Documents.Collections.AiAgentConversationCollection] = new()
+                    }
+                }));
+
+            await RunTurnAsync(database, "chats/1", "turn 1", snapshotBeforeRunning: true);
+            await RunTurnAsync(database, "chats/1", "turn 2", snapshotBeforeRunning: true);
+            await RunTurnAsync(database, "chats/1", "turn 3", snapshotBeforeRunning: true);
+
+            // the delete leaves a delete revision, the newest one, which the list skips
+            DeleteDocument(store, "chats/1");
+
+            var all = await store.AI.GetConversationSnapshotsAsync("chats/1");
+            Assert.True(all.Count >= 2, $"expected at least 2 snapshots, got {all.Count}");
+
+            var page = await store.AI.GetConversationSnapshotsAsync("chats/1", pageSize: 2);
+            Assert.Equal(2, page.Count);
+        }
+
+        [RavenFact(RavenTestCategory.Ai)]
+        public async Task K15_GetConversationSnapshots_PagingDoesNotSkipSnapshotsWithTheSameTime()
+        {
+            using var store = GetDocumentStore();
+            var database = await Databases.GetDocumentDatabaseInstanceFor(store);
+
+            // every revision gets the same LastModified, as when one transaction writes a document twice
+            var now = DateTime.UtcNow;
+            database.Time.UtcDateTime = () => now;
+
+            await RunTurnAsync(database, "chats/1", "turn 1", snapshotBeforeRunning: true);
+            await RunTurnAsync(database, "chats/1", "turn 2", snapshotBeforeRunning: true);
+            await RunTurnAsync(database, "chats/1", "turn 3", snapshotBeforeRunning: true);
+
+            var all = await store.AI.GetConversationSnapshotsAsync("chats/1");
+            Assert.True(all.Count >= 2, $"expected at least 2 snapshots, got {all.Count}");
+
+            var paged = new System.Collections.Generic.List<string>();
+            DateTime? before = null;
+            while (true)
+            {
+                var page = await store.AI.GetConversationSnapshotsAsync("chats/1", before, pageSize: 1);
+                if (page.Count == 0)
+                    break;
+
+                paged.AddRange(page.Select(s => s.Token));
+                before = page[^1].CreatedAt;
+            }
+
+            Assert.Equal(all.Select(s => s.Token), paged);
         }
 
         [RavenFact(RavenTestCategory.Ai)]
