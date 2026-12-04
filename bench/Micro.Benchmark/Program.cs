@@ -10,6 +10,12 @@ namespace Micro.Benchmark
     {
         public static void Main(string[] args)
         {
+            if (args.Length > 0 && args[0] == "alloc-profile")
+            {
+                Benchmarks.Json.DirectWriteAllocProfile.Run();
+                return;
+            }
+
             Console.WriteLine($"{nameof(Sse)} support: {Sse.IsSupported}");
             Console.WriteLine($"{nameof(Sse2)} support: {Sse2.IsSupported}");
             Console.WriteLine($"{nameof(Sse3)} support: {Sse3.IsSupported}");
