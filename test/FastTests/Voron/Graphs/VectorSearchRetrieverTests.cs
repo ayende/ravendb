@@ -19,14 +19,14 @@ public class VectorSearchRetrieverTests(ITestOutputHelper output) : StorageTest(
     private const string TreeName = "test";
 
     [RavenTheory(RavenTestCategory.Voron | RavenTestCategory.Vector)]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public void EntriesOfOneNodeKeepItsDistanceAcrossFillCalls(bool filtered, bool largePostingList)
+    [InlineDataWithRandomSeed(false, false)]
+    [InlineDataWithRandomSeed(true, false)]
+    [InlineDataWithRandomSeed(false, true)]
+    [InlineDataWithRandomSeed(true, true)]
+    public void EntriesOfOneNodeKeepItsDistanceAcrossFillCalls(bool filtered, bool largePostingList, int seed)
     {
         using var _ = Slice.From(Allocator, TreeName, out var treeName);
-        var random = new Random(1);
+        var random = new Random(seed);
         // Node 1 holds many entries and each of the 54 other nodes holds one. Entry ids grow by random gaps so that a large list does not fit in a container page.
         var multiple = Enumerable.Range(0, largePostingList ? 6000 : 5).Select(i => (long)i * 400 + random.Next(1, 400)).ToArray();
         var single = Enumerable.Range(1, 54).Select(i => multiple[^1] + i).ToArray();
@@ -102,6 +102,44 @@ public class VectorSearchRetrieverTests(ITestOutputHelper output) : StorageTest(
         using var retriever = Hnsw.ApproximateNearest(tx.LowLevelTransaction, treeName, 10, query, 0f, filter);
         Assert.Equal(0, retriever.Fill(new long[count], new float[count], filter));
         Assert.InRange(retriever.CandidatesProcessed, Math.Min(matches / 2, count / 5), count - 1);
+    }
+
+    // Each search over a large posting list opens a decoder on the transaction allocator, whether it reads the list to the end or not.
+    [RavenTheory(RavenTestCategory.Voron | RavenTestCategory.Vector)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ExactSearchOverALargePostingListReleasesItsBuffers(bool readToTheEnd)
+    {
+        using var _ = Slice.From(Allocator, TreeName, out var treeName);
+        var random = new Random(3);
+        var entries = Enumerable.Range(0, 12_000).Select(i => (long)i * 400 + random.Next(1, 400)).ToArray();
+        Build(treeName, random, 8, [(entries, RandomVector(random, 8))]);
+        var filter = new GrowableBitArray(Allocator, entries[^1] + 1);
+        for (var i = 0; i < entries.Length; i += 2)
+            filter.Add(entries[i]);
+        filter.Count = entries.Length / 2;
+        var query = MemoryMarshal.AsBytes(RandomVector(random, 8).AsSpan()).ToArray();
+
+        using var tx = Env.ReadTransaction();
+        using (var state = new Hnsw.SearchState(tx.LowLevelTransaction, treeName))
+            Assert.Equal(Constants.Graphs.VectorId.PostingList, state.GetNodeByIndex(state.GetNodeIndexById(1)).PostingListId & Constants.Graphs.VectorId.EnsureIsSingleMask);
+
+        var matches = new long[64];
+        var distances = new float[64];
+        void Search()
+        {
+            using var retriever = Hnsw.ExactNearest(tx.LowLevelTransaction, treeName, 16, query, 0f);
+            for (var read = retriever.Fill(matches, distances, filter); readToTheEnd && read > 0; read = retriever.Fill(matches, distances, filter))
+            {
+            }
+        }
+
+        var allocator = tx.LowLevelTransaction.Allocator;
+        Search();
+        var allocated = allocator._currentlyAllocated;
+        for (var i = 0; i < 10; i++)
+            Search();
+        Assert.Equal(allocated, allocator._currentlyAllocated);
     }
 
     // A binary query is searched as given, so an earlier search with the same query vector leaves the distances it read cached in the state.
