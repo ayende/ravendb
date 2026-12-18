@@ -78,8 +78,8 @@ public partial class IndexSearcher
                 var entryTermsReader = indexSearcher.GetEntryTermsReader(it.Current, ref p);
                 while (entryTermsReader.FindNextStored(vectorRootPage))
                 {
-                    var vectorHash = entryTermsReader.StoredField.Value;
-                    if (vectorsByHash.TryGetValue(vectorHash, out var vectorId))
+                    // A null vector stores no hash.
+                    if (entryTermsReader.StoredField is { } vectorHash && vectorsByHash.TryGetValue(vectorHash, out var vectorId))
                     {
                         if (nodesByVectorId.TryGetValue(vectorId, out var nodeId))
                             nodesIdsToScan.Add(nodeId);
@@ -129,7 +129,8 @@ public partial class IndexSearcher
         {
             PortableExceptions.ThrowIf<InvalidOperationException>(reader.IsVectorHash is false, "Expected vector field, but got " + metadata.FieldName + ", which isn't a vector");
 
-            if (vectorsByHash.TryGetValue(reader.StoredField.Value.ToSpan(), out var vectorId) is false)
+            // A null vector stores no hash.
+            if (reader.StoredField is not { } hash || vectorsByHash.TryGetValue(hash.ToSpan(), out var vectorId) is false)
                 continue;
 
             var vectorSpan = Hnsw.NodeReader.ReadVector(vectorId, searchState);
