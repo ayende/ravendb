@@ -33,6 +33,9 @@ namespace Voron.Data.Tables
             _allocatorName = allocatorName;
         }
 
+        // for comparing against deleting from the index directly
+        internal static bool DisabledForBenchmark;
+
         internal FixedSizeTree Index => _index;
 
         internal FixedSizeTree DeleteBuffer => _buffer;
@@ -109,7 +112,7 @@ namespace Voron.Data.Tables
         /// </summary>
         public bool Delete(long key, bool direct = false)
         {
-            if (direct ||
+            if (direct || DisabledForBenchmark ||
                 _index.TryGetLeafPageNumber(key, out long leaf, out _, out bool isFirstLeaf) == false ||
                 isFirstLeaf || // deletes from the head come in key order and empty whole leaves, they gain nothing from the buffer
                 IsHot(_index.Llt, leaf))

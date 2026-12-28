@@ -1911,6 +1911,9 @@ namespace Voron.Impl
             return dispose;
         }
 
+        /// <summary>The pages this transaction modified or allocated, for measurements.</summary>
+        internal IReadOnlyCollection<long> DirtyPages => _dirtyPages;
+
         public bool IsDirty(long p)
         {
             return _dirtyPages.Contains(p);
