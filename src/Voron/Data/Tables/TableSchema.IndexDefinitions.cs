@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -537,6 +538,39 @@ namespace Voron.Data.Tables
             public int StartIndex = -1;
 
             public int CachePosition = -1;
+
+            private DeleteBufferNames _deleteBufferNames;
+
+            /// <summary>The <see cref="EtagTree"/> delete buffer of this index, next to it in the same parent.</summary>
+            internal Slice DeleteBufferName => GetDeleteBufferNames().Buffer;
+
+            /// <summary>The sections that the delete buffer of this index allocates its pages from.</summary>
+            internal Slice DeleteBufferAllocatorName => GetDeleteBufferNames().Allocator;
+
+            private DeleteBufferNames GetDeleteBufferNames()
+            {
+                return _deleteBufferNames ??= DeleteBufferNames.For(Name.ToString());
+            }
+
+            // Schemas read from storage create new definitions, so the names are shared per index name and live as long as the process.
+            private sealed class DeleteBufferNames
+            {
+                private static readonly ConcurrentDictionary<string, DeleteBufferNames> Cache = new();
+
+                public readonly Slice Buffer;
+                public readonly Slice Allocator;
+
+                private DeleteBufferNames(string name)
+                {
+                    using (StorageEnvironment.GetStaticContext(out var ctx))
+                    {
+                        Slice.From(ctx, name + EtagTree.DeleteBufferSuffix, ByteStringType.Immutable, out Buffer);
+                        Slice.From(ctx, name + EtagTree.DeleteBufferAllocatorSuffix, ByteStringType.Immutable, out Allocator);
+                    }
+                }
+
+                public static DeleteBufferNames For(string name) => Cache.GetOrAdd(name, static n => new DeleteBufferNames(n));
+            }
 
             public long GetValue(in TableValueReader value)
             {

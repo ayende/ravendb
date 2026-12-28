@@ -261,9 +261,25 @@ namespace Voron.Impl
             return value;
         }
 
+        private List<EtagTree.DeleteBufferWriter> _pendingEtagDrains;
+
+        internal void RegisterPendingEtagDrain(EtagTree.DeleteBufferWriter writer)
+        {
+            _pendingEtagDrains ??= new List<EtagTree.DeleteBufferWriter>();
+            _pendingEtagDrains.Add(writer);
+        }
+
         internal void PrepareForCommit()
         {
             OnBeforeCommit?.Invoke(this);
+
+            if (_pendingEtagDrains != null)
+            {
+                // the drains modify trees, so they run before the tree headers are written
+                foreach (var writer in _pendingEtagDrains)
+                    writer.ApplyPending();
+                _pendingEtagDrains = null;
+            }
 
             if (_multiValueTrees != null)
             {
@@ -571,6 +587,26 @@ namespace Voron.Impl
             return val == null ? RootObjectType.None : val->RootObjectType;
         }
 
+        /// <summary>An etag index of a table, for reading it without opening the table.</summary>
+        public EtagTree EtagTreeFor(Tree tableTree, TableSchema.FixedSizeKeyIndexDef indexDef)
+        {
+            Debug.Assert(indexDef.IsGlobal == false, $"{indexDef.Name} is global");
+            return new EtagTree(
+                tableTree.FixedTreeFor(indexDef.Name, valSize: sizeof(long)),
+                tableTree.FixedTreeFor(indexDef.DeleteBufferName, valSize: 0),
+                indexDef.DeleteBufferAllocatorName);
+        }
+
+        /// <summary>A global etag index, for reading it outside of its tables.</summary>
+        public EtagTree EtagTreeFor(TableSchema.FixedSizeKeyIndexDef indexDef)
+        {
+            Debug.Assert(indexDef.IsGlobal, $"{indexDef.Name} is not global, read it through its table");
+            return new EtagTree(
+                GetGlobalFixedSizeTree(indexDef.Name, sizeof(long), isIndexTree: true),
+                GetGlobalFixedSizeTree(indexDef.DeleteBufferName, 0, isIndexTree: true),
+                indexDef.DeleteBufferAllocatorName);
+        }
+
         public FixedSizeTree GetGlobalFixedSizeTree(Slice name, ushort valSize, bool isIndexTree = false, NewPageAllocator newPageAllocator = null)
         {
             _globalFixedSizeTree ??= new Dictionary<Slice, FixedSizeTree>(SliceStructComparer.Instance);
@@ -679,11 +715,35 @@ namespace Voron.Impl
                 if (tableTree.TryRead(indexDef.Name, out _) == false)
                     continue;
 
-                var index = table.GetFixedSizeTree(indexDef);
+                var etagTree = table.GetEtagTree(indexDef);
 
-                DeleteFixedTree(index, isInRoot: false);
+                DeleteFixedTree(etagTree.Index, isInRoot: false);
+                tableTree.Delete(etagTree.Index.Name);
 
-                tableTree.Delete(index.Name);
+                if (etagTree.DeleteBuffer.NumberOfEntries != 0)
+                {
+                    etagTree.EnsureBufferAllocator(); // the buffer frees its pages to its allocator
+                    DeleteFixedTree(etagTree.DeleteBuffer, isInRoot: false);
+                    tableTree.Delete(etagTree.DeleteBuffer.Name);
+                }
+
+                if (tableTree.TryRead(indexDef.DeleteBufferAllocatorName, out _))
+                {
+                    var allocator = new NewPageAllocator(LowLevelTransaction, tableTree, indexDef.DeleteBufferAllocatorName);
+                    var sections = allocator.GetAllocationStorageFst();
+                    using (var it = sections.Iterate())
+                    {
+                        if (it.Seek(long.MinValue))
+                        {
+                            do
+                            {
+                                for (int i = 0; i < NewPageAllocator.NumberOfPagesInSection; i++)
+                                    LowLevelTransaction.FreePage(it.CurrentKey + i);
+                            } while (it.MoveNext());
+                        }
+                    }
+                    DeleteFixedTree(sections, isInRoot: false);
+                }
             }
 
             // raw data sections

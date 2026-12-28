@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -41,6 +41,20 @@ namespace Voron.Data.Fixed
         private readonly int _tombstonesCapacity;
 
         private NewPageAllocator _newPageAllocator;
+
+        /// <summary>
+        /// Called when a leaf is full and an add would split it. It may remove entries from this tree, or read it; when it
+        /// does either, it must return true, and the add searches the tree again (the split needs the search state).
+        /// </summary>
+        internal ILeafSplitHandler LeafSplitHandler;
+
+        /// <summary>The leaf page number given to <see cref="LeafSplitHandler"/> when the embedded tree is about to move to a page.</summary>
+        internal const long EmbeddedLeaf = -1;
+
+        internal interface ILeafSplitHandler
+        {
+            bool BeforeLeafSplit(FixedSizeTree<TVal> tree, long leafPageNumber);
+        }
 
         private static readonly ObjectPool<FastStack<FixedSizeTreePage<TVal>>> CursorObjectPool = new(() => new FastStack<FixedSizeTreePage<TVal>>(8));
         private FastStack<FixedSizeTreePage<TVal>> _cursor;
@@ -414,6 +428,9 @@ namespace Voron.Data.Fixed
                     return AddLargeEntry(key, out isNew);
                 }
 
+                if (LeafSplitHandler != null && LeafSplitHandler.BeforeLeafSplit(this, page.PageNumber))
+                    return AddAfterLeafSplitHandler(key, out isNew);
+
                 PageSplit(page, key);
 
                 // now we know we have enough space, or we need to split the parent pageNum
@@ -542,6 +559,29 @@ namespace Voron.Data.Fixed
             {
                 throw new InvalidOperationException($"Expected number of entries {header->NumberOfEntries}, actual {numberOfEntriesInTree}");
             }
+
+            ValidateKeyRanges(GetReadOnlyPage(header->RootPageNumber), TVal.MinValue, TVal.MaxValue, hasUpperBound: false);
+        }
+
+        // every key under a branch entry is at least its key, and smaller than the key of the next entry
+        private void ValidateKeyRanges(FixedSizeTreePage<TVal> page, TVal lowerBound, TVal upperBound, bool hasUpperBound)
+        {
+            for (int i = 0; i < page.NumberOfEntries; i++)
+            {
+                var key = page.GetKey(i);
+                bool isChecked = page.IsBranch ? i > 0 : page.IsTombstoned(i) == false;
+                if (isChecked && (key < lowerBound || (hasUpperBound && key >= upperBound)))
+                    throw new InvalidOperationException($"Page {page.PageNumber} has the key {key} at {i}, outside of its range [{lowerBound}, {upperBound})");
+
+                if (page.IsBranch == false)
+                    continue;
+
+                bool hasNext = i + 1 < page.NumberOfEntries;
+                ValidateKeyRanges(GetReadOnlyPage(page.GetEntry(i)->PageNumber),
+                    i == 0 ? lowerBound : key,
+                    hasNext ? page.GetKey(i + 1) : upperBound,
+                    hasNext || hasUpperBound);
+            }
         }
 
         internal FixedSizeTreePage<TVal> GetReadOnlyPage(long pageNumber)
@@ -560,9 +600,17 @@ namespace Voron.Data.Fixed
         /// read (they are usually in memory). False when there is no leaf to read: the tree is embedded or one page, or the
         /// walk already read the leaf. This does not use or fill the per transaction search state.
         /// </summary>
-        public bool TryGetLeafPageNumber(TVal key, out long pageNumber)
+        public bool TryGetLeafPageNumber(TVal key, out long pageNumber) => TryGetLeafPageNumber(key, out pageNumber, out _, out _);
+
+        /// <summary>
+        /// Like <see cref="TryGetLeafPageNumber(TVal, out long)"/>, and also gives <paramref name="nextLeafFirstKey"/>: every
+        /// key smaller than it, from <paramref name="key"/> up, is in the same leaf. It is <c>TVal.MaxValue</c> for the last leaf.
+        /// </summary>
+        public bool TryGetLeafPageNumber(TVal key, out long pageNumber, out TVal nextLeafFirstKey, out bool isFirstLeaf)
         {
             pageNumber = -1;
+            nextLeafFirstKey = TVal.MaxValue;
+            isFirstLeaf = true;
             if (Type != RootObjectType.FixedSizeTree)
                 return false; // an embedded tree is part of its parent's value
             var header = (FixedSizeTreeHeader.Large*)_parent.DirectRead(_treeName);
@@ -578,6 +626,10 @@ namespace Voron.Data.Fixed
                 BinarySearch(ref page, key);
                 if (page.LastMatch < 0 && page.LastSearchPosition > 0)
                     page.LastSearchPosition--;
+                if (page.LastSearchPosition + 1 < page.NumberOfEntries)
+                    nextLeafFirstKey = page.GetKey(page.LastSearchPosition + 1);
+                if (page.LastSearchPosition != 0)
+                    isFirstLeaf = false;
                 var childPageNumber = page.GetEntry(page.LastSearchPosition)->PageNumber;
                 if (level == header->Depth - 1)
                 {
@@ -883,8 +935,30 @@ namespace Voron.Data.Fixed
             newEntry->PageNumber = pageNum;
         }
 
+        // the handler removed entries, so the tree may be embedded, large or gone
+        private byte* AddAfterLeafSplitHandler(TVal key, out bool isNew)
+        {
+            switch (Type)
+            {
+                case null:
+                    isNew = true;
+                    return AddNewEntry(key);
+                case RootObjectType.EmbeddedFixedSizeTree:
+                    return AddEmbeddedEntry(key, out isNew);
+                default:
+                    return AddLargeEntry(key, out isNew);
+            }
+        }
+
         private byte* AddEmbeddedEntry(TVal key, out bool isNew)
         {
+            if (LeafSplitHandler != null &&
+                ((FixedSizeTreeHeader.Embedded*)_parent.DirectRead(_treeName))->NumberOfEntries >= _maxEmbeddedEntries &&
+                LeafSplitHandler.BeforeLeafSplit(this, EmbeddedLeaf))
+            {
+                return AddAfterLeafSplitHandler(key, out isNew);
+            }
+
             using (_tx.Allocator.Allocate(Constants.Storage.PageSize, out ByteString tmp))
             {
                 tmp.Clear();
