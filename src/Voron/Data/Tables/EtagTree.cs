@@ -217,6 +217,8 @@ namespace Voron.Data.Tables
                 {
                     if (_pendingDrainUpTo == -1)
                         PrepareDrain();
+                    // the drain includes at least one key; if the keys below it are already gone, it removes nothing and is
+                    // cleared, so the next pass scans the buffer again
                     Apply(_pendingDrainUpTo);
                     return true;
                 }
@@ -304,7 +306,7 @@ namespace Voron.Data.Tables
             /// Finds the index leaves of the lowest buffered keys, up to half of the buffer, and starts reading them. Whole index
             /// leaves are taken, so a drain writes each of them once.
             /// </summary>
-            private void PrepareDrain()
+            internal void PrepareDrain()
             {
                 var half = _buffer.NumberOfEntries / 2;
                 var leaves = new List<long>();
@@ -321,7 +323,7 @@ namespace Voron.Data.Tables
                         long key = it.CurrentKey;
                         if (key >= nextLeafFirstKey)
                         {
-                            if (covered >= half)
+                            if (covered > 0 && covered >= half)
                             {
                                 _pendingDrainUpTo = key;
                                 break;
@@ -343,14 +345,14 @@ namespace Voron.Data.Tables
             }
 
             /// <summary>Removes the buffered keys below <paramref name="upTo"/> from the index and the buffer, in key order.</summary>
-            public void Apply(long upTo)
+            public int Apply(long upTo)
             {
                 _pendingDrainUpTo = -1;
                 var keys = new List<long>();
                 using (var it = _buffer.Iterate())
                 {
                     if (it.Seek(long.MinValue) == false)
-                        return;
+                        return 0;
                     do
                     {
                         if (it.CurrentKey >= upTo)
@@ -360,6 +362,7 @@ namespace Voron.Data.Tables
                 }
 
                 RemoveFromIndexAndBuffer(keys);
+                return keys.Count;
             }
 
             /// <summary>Applies a drain that is still pending, before the transaction commits.</summary>

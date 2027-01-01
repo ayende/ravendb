@@ -173,6 +173,34 @@ namespace FastTests.Voron.Tables
         }
 
         [RavenFact(RavenTestCategory.Voron)]
+        public void DrainOfABufferWithOneKeyRemovesIt()
+        {
+            CreateDocuments(20_000);
+            Env.FlushLogToDataFile();
+
+            using (var tx = Env.WriteTransaction())
+            {
+                var table = tx.OpenTable(_schema, TableName);
+                Delete(table, 8_000);
+
+                var etagTree = table.GetEtagTree(_localEtags);
+                Assert.Equal(1, etagTree.NumberOfBufferedDeletes);
+
+                // half of one key is zero keys, the drain must still take that key, or a full buffer would never shrink
+                var writer = (EtagTree.DeleteBufferWriter)etagTree.DeleteBuffer.LeafSplitHandler;
+                writer.PrepareDrain();
+                writer.ApplyPending();
+
+                Assert.Equal(0, etagTree.NumberOfBufferedDeletes);
+                AssertReadersMatch(tx, table);
+                tx.Commit();
+            }
+
+            using (var tx = Env.ReadTransaction())
+                AssertReadersMatch(tx, tx.OpenTable(_schema, TableName));
+        }
+
+        [RavenFact(RavenTestCategory.Voron)]
         public void ReadTransactionKeepsItsSnapshotAcrossDrains()
         {
             using var _ = LimitBufferPages(3);
