@@ -294,25 +294,27 @@ namespace Voron.Data.Fixed
 
             _changes++;
 
-            isNew = false;
+            ptr = AddEntry(key, out isNew);
+            return new DirectAddScope(this);
+        }
+
+        // also called again after the leaf split handler removed entries, so the tree may have become embedded or gone
+        private byte* AddEntry(TVal key, out bool isNew)
+        {
             switch (Type)
             {
                 case null:
-                    ptr = AddNewEntry(key);
                     isNew = true;
-                    break;
+                    return AddNewEntry(key);
                 case RootObjectType.EmbeddedFixedSizeTree:
-                    ptr = AddEmbeddedEntry(key, out isNew);
-                    break;
+                    return AddEmbeddedEntry(key, out isNew);
                 case RootObjectType.FixedSizeTree:
-                    ptr = AddLargeEntry(key, out isNew);
-                    break;
+                    return AddLargeEntry(key, out isNew);
                 default:
                     ThrowInvalidFixedSizeTreeType();
-                    ptr = null; // Never happens
-                    break;
+                    isNew = false;
+                    return null; // Never happens
             }
-            return new DirectAddScope(this);
         }
 
         [DoesNotReturn]
@@ -429,7 +431,7 @@ namespace Voron.Data.Fixed
                 }
 
                 if (LeafSplitHandler != null && LeafSplitHandler.BeforeLeafSplit(this, page.PageNumber))
-                    return AddAfterLeafSplitHandler(key, out isNew);
+                    return AddEntry(key, out isNew);
 
                 PageSplit(page, key);
 
@@ -935,28 +937,13 @@ namespace Voron.Data.Fixed
             newEntry->PageNumber = pageNum;
         }
 
-        // the handler removed entries, so the tree may be embedded, large or gone
-        private byte* AddAfterLeafSplitHandler(TVal key, out bool isNew)
-        {
-            switch (Type)
-            {
-                case null:
-                    isNew = true;
-                    return AddNewEntry(key);
-                case RootObjectType.EmbeddedFixedSizeTree:
-                    return AddEmbeddedEntry(key, out isNew);
-                default:
-                    return AddLargeEntry(key, out isNew);
-            }
-        }
-
         private byte* AddEmbeddedEntry(TVal key, out bool isNew)
         {
             if (LeafSplitHandler != null &&
                 ((FixedSizeTreeHeader.Embedded*)_parent.DirectRead(_treeName))->NumberOfEntries >= _maxEmbeddedEntries &&
                 LeafSplitHandler.BeforeLeafSplit(this, EmbeddedLeaf))
             {
-                return AddAfterLeafSplitHandler(key, out isNew);
+                return AddEntry(key, out isNew);
             }
 
             using (_tx.Allocator.Allocate(Constants.Storage.PageSize, out ByteString tmp))
